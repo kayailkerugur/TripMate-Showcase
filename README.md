@@ -122,17 +122,51 @@ if let pendingRefresh, pendingRefresh.revision == revision {
 ### 2. Testable by design
 [`code-samples/Tests/NetworkControllerTests.swift`](code-samples/Tests/NetworkControllerTests.swift)
 
-The HTTP transport is injected as a closure, so the refresh race can be reproduced deterministically in XCTest. Two requests fail together, exactly one refresh happens, and both retry with the new token. The test suite also covers validation, error parsing, multi-city trips and drafts.
+The HTTP transport is injected as a closure, so both races can be reproduced deterministically in XCTest using expectations with timeouts, so a regression fails quickly instead of hanging:
+
+- Two requests fail together, exactly one refresh happens, and both retry with the new token.
+- The user signs out while a refresh is in flight. The refresh then succeeds, but its late tokens are never stored or used.
 
 ```swift
-async let first = network.data(for: request)
-async let second = network.data(for: request)
-_ = try await [first, second]
-XCTAssertEqual(refreshes, 1)   // single flight
-XCTAssertEqual(retried, 2)
+async let pending = network.data(for: request)
+await fulfillment(of: [refreshStarted], timeout: 2)
+tokens.requireSignIn()                 // the user signs out mid-refresh
+signedOut.fulfill()
+// … the late 200 response arrives …
+XCTAssertEqual(savedRefreshes, 0)      // the old session stays gone
+XCTAssertFalse(retriedWithNewToken)
 ```
 
-### 3. SwiftData drafts that are scoped to their owner and saved atomically
+I checked that the second test catches the bug it is meant to catch: when I removed the session-revision check from the network layer, the test failed. The full suite also covers validation, error parsing, multi-city trips and drafts.
+
+### 3. A SwiftUI screen and its view model: multi-city planning
+[`MultiCityPlannerView.swift`](code-samples/Features/MultiCityPlanner/MultiCityPlannerView.swift) · [`MultiCityPlannerViewModel.swift`](code-samples/Features/MultiCityPlanner/MultiCityPlannerViewModel.swift)
+
+This sample is a condensed version of the planner screen from v2.1. The view only displays state; the view model owns validation, drafts and error handling.
+
+- **Validation** returns a single, actionable message. Problems are checked in the order a traveler would fix them: dates, number of stops, how days are split between stops, stop details, then interests. Any edit clears the message, so it never goes out of date.
+- **Error recovery:** if a draft fails to save, an inline *Retry* appears, and plan generation waits until the draft is saved. Server errors become localized messages (validation details, expired session, rate limit, maintenance). The user's input is never lost.
+- **UI decisions:** system text styles so the screen scales with Dynamic Type, 44 pt tap targets, and a *Move up / Move down / Remove* menu instead of drag-only reordering, so VoiceOver and Switch Control users can reorder stops. Error messages appear right above the button the user just tapped.
+
+```swift
+if requiresDraftDates {
+    message = appLocalized("tripDraft.chooseDates")
+} else if !(1...TripDestinationDraft.maximumCount).contains(destinations.count) {
+    message = appLocalized("multiCity.error.destinationCount")   // "Add between 1 and 10 cities."
+} else if let allocation = destinationDaysError {
+    message = allocation
+} …
+```
+
+<p>
+  <img src="screenshots/accessibility/multi-city-default.png" width="220" alt="Multi-city planner at the default text size">
+  <img src="screenshots/accessibility/multi-city-ax-xl.png" width="220" alt="The same screen at Accessibility Extra Large text size">
+  <img src="screenshots/accessibility/multi-city-validation-ax-xl.png" width="220" alt="Validation error at Accessibility Extra Large text size">
+</p>
+
+<sub>The same screen at the default text size, at <b>Accessibility XL</b>, and showing the validation message that appears when you tap <i>Create My Plan</i> without adding a city.</sub>
+
+### 4. SwiftData drafts that are scoped to their owner and saved atomically
 [`code-samples/Persistence/TripDraftStore.swift`](code-samples/Persistence/TripDraftStore.swift)
 
 Drafts are filtered by owner with `#Predicate`, so a second account on the same device never sees them. Their contents are stored as versioned, validated JSON. Each write uses its own `ModelContext` with autosave turned off, so completing a draft and inserting the new trip happen in a single `save()`.
@@ -144,17 +178,17 @@ var request = FetchDescriptor<TripDraftData>(predicate: #Predicate {
 request.fetchLimit = 1
 ```
 
-### 4. A lightweight widget fed through an App Group
+### 5. A lightweight widget fed through an App Group
 [`code-samples/Widget/UpcomingTripWidget.swift`](code-samples/Widget/UpcomingTripWidget.swift)
 
 The widget never opens the database. Whenever trips change, the app writes a small `Codable` snapshot to a shared App Group and reloads the timeline. The widget reloads again only at midnight, when "N days until your trip" changes. Tapping it opens the trip through a deep link.
 
-### 5. Local reminders that never duplicate
+### 6. Local reminders that never duplicate
 [`code-samples/Notifications/TripReminderService.swift`](code-samples/Notifications/TripReminderService.swift)
 
 The service handles every authorization state, including provisional and ephemeral. Each reminder has a fixed identifier per trip and reminder type, so rescheduling replaces the old reminder instead of adding a second one. If a trip starts today and the morning reminder time has already passed, the reminder is still delivered.
 
-### 6. In-app language switching across 7 languages
+### 7. In-app language switching across 7 languages
 [`code-samples/Localization/AppLanguage.swift`](code-samples/Localization/AppLanguage.swift)
 
 Travelers can choose a language other than the device language. Every string, including text built outside SwiftUI for notifications, Calendar events and PDFs, goes through one `appLocalized(_:)` helper backed by String Catalogs. The same locale is injected into the SwiftUI environment, so dates and numbers follow the choice right away.
@@ -163,7 +197,7 @@ Travelers can choose a language other than the device language. Every string, in
 
 - **Session security:** tokens live in the Keychain; a forced sign-out invalidates the session revision, so stale requests can't bring the session back.
 - **Offline-aware:** an `NWPathMonitor`-based monitor plus local SwiftData copies keep saved trips available without a connection.
-- **Accessibility and theming:** accessibility labels, Dynamic Type-friendly layouts, and adaptive light/dark themes from the v2 design system.
+- **Accessibility and theming:** accessibility labels on icon-only controls, Dynamic Type in the planning flow (see the screenshots under highlight 3), and adaptive light/dark themes from the v2 design system. Some v2 dashboard cards still use fixed type sizes; moving them to text styles is the next step.
 - **Resilient storage:** if the persistent SwiftData store can't be opened, the app falls back to an in-memory store instead of crashing.
 - **Privacy:** the app asks for location, notification, calendar and photo access only when you use the feature that needs it.
 

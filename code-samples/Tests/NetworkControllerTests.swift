@@ -1,8 +1,10 @@
 // TripMate — code sample (excerpt from the XCTest suite)
 //
-// Because the transport is injected, the token-refresh race can be reproduced
-// deterministically: two requests hit 401 at the same time and must share a
-// single refresh call, then both retry with the new bearer token.
+// Because the transport is injected, the token-refresh races can be reproduced
+// deterministically with XCTest expectations (each wait has a timeout, so a
+// regression fails fast instead of hanging):
+//   • two requests hit 401 together and share a single refresh call,
+//   • a sign-out during the refresh is never undone by the late response.
 // All tokens and URLs below are fake test values.
 
 import XCTest
@@ -16,10 +18,12 @@ final class NetworkControllerTests: XCTestCase {
         var sessionRevision = UUID()
         var storageReload: (() -> Void)?
         var signInRequired = false
+        var onSaveRefresh: (() -> Void)?
 
         func fetch() { storageReload?() }
 
         func saveRefresh(token: String, refreshToken: String) -> Bool {
+            onSaveRefresh?()
             self.token = token
             self.refreshToken = refreshToken
             return true
@@ -49,17 +53,22 @@ final class NetworkControllerTests: XCTestCase {
     func testConcurrentUnauthorizedRequestsShareOneRefreshAndRetryWithBearer() async throws {
         let tokens = TestTokens()
         var staleRequests = 0, retried = 0, refreshes = 0
+        let bothRequestsRejected = expectation(description: "both requests received 401")
+        bothRequestsRejected.expectedFulfillmentCount = 2
 
         let network = makeNetwork(tokens) { request in
             if request.url == self.refreshURL {
                 refreshes += 1
                 XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-                // Hold the refresh until BOTH stale requests have failed.
-                while staleRequests < 2 { await Task.yield() }
+                // Hold the refresh until BOTH requests have failed, or fail the test after 2 s.
+                await self.fulfillment(of: [bothRequestsRejected], timeout: 2)
                 return (Data(#"{"accessToken":"new-access","refreshToken":"rotated-refresh"}"#.utf8), 200)
             }
             switch request.value(forHTTPHeaderField: "Authorization") {
-            case "Bearer old-access": staleRequests += 1; return (Data(), 401)
+            case "Bearer old-access":
+                staleRequests += 1
+                bothRequestsRejected.fulfill()
+                return (Data(), 401)
             case "Bearer new-access": retried += 1; return (Data("[]".utf8), 200)
             default: XCTFail("Unexpected Authorization header"); return (Data(), 400)
             }
@@ -74,6 +83,46 @@ final class NetworkControllerTests: XCTestCase {
         XCTAssertEqual(refreshes, 1)          // single flight
         XCTAssertEqual(retried, 2)
         XCTAssertEqual(tokens.refreshToken, "rotated-refresh")
+    }
+
+    /// The user signs out while a refresh is in flight. The refresh then succeeds,
+    /// but its late response must not bring the old session back.
+    func testSignOutDuringRefreshIgnoresLateRefreshResponse() async throws {
+        let tokens = TestTokens()
+        let refreshStarted = expectation(description: "refresh request sent")
+        let signedOut = expectation(description: "user signed out")
+        var savedRefreshes = 0
+        var retriedWithNewToken = false
+        tokens.onSaveRefresh = { savedRefreshes += 1 }
+
+        let network = makeNetwork(tokens) { request in
+            if request.url == self.refreshURL {
+                refreshStarted.fulfill()
+                await self.fulfillment(of: [signedOut], timeout: 2)
+                return (Data(#"{"accessToken":"late-access","refreshToken":"late-refresh"}"#.utf8), 200)
+            }
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer late-access" {
+                retriedWithNewToken = true
+            }
+            return (Data(), 401)
+        }
+
+        async let pending = network.data(for: request)
+        await fulfillment(of: [refreshStarted], timeout: 2)
+        tokens.requireSignIn()                       // the user signs out
+        let revisionAfterSignOut = tokens.sessionRevision
+        signedOut.fulfill()
+
+        do {
+            _ = try await pending
+            XCTFail("Expected the request to fail after sign-out")
+        } catch {
+            XCTAssertNil(tokens.token)
+            XCTAssertNil(tokens.refreshToken)
+            XCTAssertEqual(tokens.sessionRevision, revisionAfterSignOut)
+            XCTAssertEqual(savedRefreshes, 0)        // late tokens were never stored
+            XCTAssertFalse(retriedWithNewToken)      // and never used
+        }
     }
 
     func testRefreshConflictReloadsStoredTokens() async throws {
